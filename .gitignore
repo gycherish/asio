@@ -25,3 +25,4 @@ test-driver
 __pycache__/
 /*.cpp
 /*.hpp
+.cache

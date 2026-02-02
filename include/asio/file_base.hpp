@@ -63,6 +63,9 @@ public:
   /// Open the file so that write operations automatically synchronise the file
   /// data and metadata to disk.
   static const flags sync_all_on_write = implementation_defined;
+
+  /// Open the file to minimize cache effects
+  static const flags direct = implementation_defined;
 #else
   enum flags
   {
@@ -74,7 +77,8 @@ public:
     create = 16,
     exclusive = 32,
     truncate = 64,
-    sync_all_on_write = 128
+    sync_all_on_write = 128,
+    direct = 256
 #else // defined(ASIO_WINDOWS)
     read_only = O_RDONLY,
     write_only = O_WRONLY,
@@ -83,7 +87,8 @@ public:
     create = O_CREAT,
     exclusive = O_EXCL,
     truncate = O_TRUNC,
-    sync_all_on_write = O_SYNC
+    sync_all_on_write = O_SYNC,
+    direct = O_DIRECT
 #endif // defined(ASIO_WINDOWS)
   };
 

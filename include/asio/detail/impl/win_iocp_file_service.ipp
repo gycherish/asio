@@ -117,6 +117,8 @@ asio::error_code win_iocp_file_service::open(
     flags |= FILE_FLAG_RANDOM_ACCESS;
   if ((open_flags & file_base::sync_all_on_write) != 0)
     flags |= FILE_FLAG_WRITE_THROUGH;
+  if ((open_flags & file_base::direct) != 0)
+    flags |= FILE_FLAG_NO_BUFFERING;
 
   impl.offset_ = 0;
   HANDLE handle = ::CreateFileW(wide_path.get(),

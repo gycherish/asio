@@ -57,8 +57,8 @@ void test()
 
   try
   {
-    io_context ioc;
-    const io_context::executor_type ioc_ex = ioc.get_executor();
+    asio::io_context ioc;
+    const asio::io_context::executor_type ioc_ex = ioc.get_executor();
     char mutable_char_buffer[128] = "";
     const char const_char_buffer[128] = "";
     archetypes::lazy_handler lazy;
@@ -81,7 +81,7 @@ void test()
 
     stream_file file9(std::move(file8));
 
-    basic_stream_file<io_context::executor_type> file10(ioc);
+    basic_stream_file<asio::io_context::executor_type> file10(ioc);
     stream_file file11(std::move(file10));
 
     // basic_stream_file operators.

@@ -62,7 +62,7 @@ void test()
 
   try
   {
-    io_context ioc;
+    asio::io_context ioc;
     char mutable_char_buffer[128] = "";
     const char const_char_buffer[128] = "";
     asio::ssl::context context(asio::ssl::context::sslv23);

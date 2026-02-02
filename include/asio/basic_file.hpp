@@ -38,6 +38,8 @@
 # include "asio/detail/win_iocp_file_service.hpp"
 #elif defined(ASIO_HAS_IO_URING)
 # include "asio/detail/io_uring_file_service.hpp"
+#elif defined(ASIO_HAS_AIO)
+# include "asio/detail/libaio_file_service.hpp"
 #endif
 
 #include "asio/detail/push_options.hpp"
@@ -86,6 +88,8 @@ public:
   typedef detail::win_iocp_file_service::native_handle_type native_handle_type;
 #elif defined(ASIO_HAS_IO_URING)
   typedef detail::io_uring_file_service::native_handle_type native_handle_type;
+#elif defined(ASIO_HAS_AIO)
+  typedef detail::libaio_file_service::native_handle_type native_handle_type;
 #endif
 
   /// Construct a basic_file without opening it.
@@ -919,6 +923,8 @@ protected:
   detail::io_object_impl<detail::win_iocp_file_service, Executor> impl_;
 #elif defined(ASIO_HAS_IO_URING)
   detail::io_object_impl<detail::io_uring_file_service, Executor> impl_;
+#elif defined(ASIO_HAS_AIO)
+  detail::io_object_impl<detail::libaio_file_service, Executor> impl_;
 #endif
 
 private:
