@@ -22,6 +22,8 @@
 
 #include <cstring>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <stdio.h>
 #include "asio/detail/io_uring_file_service.hpp"
 
 #include "asio/detail/push_options.hpp"
@@ -62,6 +64,8 @@ asio::error_code io_uring_file_service::open(
     return ec;
   }
 
+  impl.is_direct_ = (open_flags & file_base::direct) != 0;
+
   // We're done. Take ownership of the serial port descriptor.
   if (descriptor_service_.assign(impl, fd, ec))
   {
@@ -95,6 +99,36 @@ asio::error_code io_uring_file_service::resize(
   descriptor_ops::get_last_error(ec, result != 0);
   ASIO_ERROR_LOCATION(ec);
   return ec;
+}
+
+int io_uring_file_service::align(implementation_type& impl)
+{
+  // return cached align
+  if (impl.align_ > -1) {
+    return impl.align_;
+  }
+
+  if (!impl.is_direct_) {
+    impl.align_ = 0;
+    return impl.align_;
+  }
+
+  impl.align_ = 512;
+  struct stat st;
+  int result = ::fstat(native_handle(impl), &st);
+  if (result == 0) {
+      char path[128];
+      snprintf(path, sizeof(path), "/sys/dev/block/%d:%d/queue/logical_block_size", major(st.st_dev), minor(st.st_dev));
+      FILE* f = ::fopen(path, "r");
+      if (f) {
+          int align = 0;
+          if (::fscanf(f, "%d", &align) == 1) {
+              impl.align_ = align;
+          }
+          ::fclose(f);
+      }
+  }
+  return impl.align_;
 }
 
 asio::error_code io_uring_file_service::sync_all(

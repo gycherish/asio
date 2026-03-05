@@ -20,6 +20,8 @@
 #if defined(ASIO_HAS_FILE) && defined(ASIO_HAS_AIO)
 
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <stdio.h>
 #include <utility>
 #include "asio/detail/libaio_file_service.hpp"
 
@@ -37,6 +39,7 @@ void libaio_file_service::construct(implementation_type& impl) {
     impl.descriptor_ = -1;
     impl.state_ = 0;
     impl.io_object_data_ = 0;
+    impl.align_ = -1;
     impl.is_stream_ = false;
     impl.offset_ = 0;
 }
@@ -45,6 +48,7 @@ void libaio_file_service::move_construct(implementation_type& impl, implementati
     impl.descriptor_ = std::exchange(other_impl.descriptor_, -1);
     impl.state_ = std::exchange(other_impl.state_, 0);
     impl.io_object_data_ = std::exchange(other_impl.io_object_data_, nullptr);
+    impl.align_ = std::exchange(other_impl.align_, -1);
     impl.is_stream_ = std::exchange(other_impl.is_stream_, false);
     impl.offset_ = std::exchange(other_impl.offset_, 0);
 }
@@ -54,6 +58,7 @@ void libaio_file_service::move_assign(implementation_type& impl, libaio_file_ser
     impl.descriptor_ = std::exchange(other_impl.descriptor_, -1);
     impl.state_ = std::exchange(other_impl.state_, 0);
     impl.io_object_data_ = std::exchange(other_impl.io_object_data_, nullptr);
+    impl.align_ = std::exchange(other_impl.align_, -1);
     impl.is_stream_ = std::exchange(other_impl.is_stream_, false);
     impl.offset_ = std::exchange(other_impl.offset_, 0);
 }
@@ -76,7 +81,6 @@ asio::error_code libaio_file_service::assign(implementation_type& impl, const na
     libaio_service_.register_io_object(impl.io_object_data_);
     impl.descriptor_ = native_descriptor;
     impl.state_ = descriptor_ops::possible_dup;
-    impl.offset_ = 0;
     ec = success_ec_;
     return ec;
 }
@@ -87,6 +91,8 @@ asio::error_code libaio_file_service::open(implementation_type& impl, const char
         return ec;
     }
 
+    // must use direct io for libaio
+    open_flags |= file_base::direct;
     descriptor_ops::state_type state = 0;
     int fd = descriptor_ops::open(path, static_cast<int>(open_flags), 0777, ec);
     if (fd < 0) {
@@ -145,6 +151,30 @@ asio::error_code libaio_file_service::resize(implementation_type& impl, uint64_t
     int result = ::ftruncate(native_handle(impl), n);
     descriptor_ops::get_last_error(ec, result != 0);
     return ec;
+}
+
+int libaio_file_service::align(implementation_type& impl) {
+    // return cached align
+    if (impl.align_ > -1) {
+        return impl.align_;
+    }
+
+    impl.align_ = 512;
+    struct stat st;
+    int result = ::fstat(native_handle(impl), &st);
+    if (result == 0) {
+        char path[128];
+        snprintf(path, sizeof(path), "/sys/dev/block/%d:%d/queue/logical_block_size", major(st.st_dev), minor(st.st_dev));
+        FILE* f = ::fopen(path, "r");
+        if (f) {
+            int align = 0;
+            if (::fscanf(f, "%d", &align) == 1) {
+                impl.align_ = align;
+            }
+            ::fclose(f);
+        }
+    }
+    return impl.align_;
 }
 
 asio::error_code libaio_file_service::sync_all(implementation_type& impl, asio::error_code& ec) {

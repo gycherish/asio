@@ -855,6 +855,15 @@ public:
     ASIO_SYNC_OP_VOID_RETURN(ec);
   }
 
+  /// Get the alignment size of the file.
+  /**
+   * This function determines the alignment size of the file, in bytes.
+   */
+  int align()
+  {
+    return impl_.get_service().align(impl_.get_implementation());
+  }
+
   /// Synchronise the file to disk.
   /**
    * This function synchronises the file data and metadata to disk. Note that

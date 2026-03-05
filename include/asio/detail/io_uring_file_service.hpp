@@ -50,7 +50,8 @@ public:
   private:
     // Only this service will have access to the internal values.
     friend class io_uring_file_service;
-
+    int align_;
+    bool is_direct_;
     bool is_stream_;
   };
 
@@ -63,6 +64,8 @@ public:
   void construct(implementation_type& impl)
   {
     descriptor_service_.construct(impl);
+    impl.align_ = -1;
+    impl.is_direct_ = false;
     impl.is_stream_ = false;
   }
 
@@ -71,6 +74,8 @@ public:
       implementation_type& other_impl)
   {
     descriptor_service_.move_construct(impl, other_impl);
+    impl.align_ = other_impl.align_;
+    impl.is_direct_ = other_impl.is_direct_;
     impl.is_stream_ = other_impl.is_stream_;
   }
 
@@ -81,6 +86,8 @@ public:
   {
     descriptor_service_.move_assign(impl,
         other_service.descriptor_service_, other_impl);
+    impl.align_ = other_impl.align_;
+    impl.is_direct_ = other_impl.is_direct_;
     impl.is_stream_ = other_impl.is_stream_;
   }
 
@@ -149,6 +156,9 @@ public:
   // Alter the size of the file.
   ASIO_DECL asio::error_code resize(implementation_type& impl,
       uint64_t n, asio::error_code& ec);
+
+  // Get the alignment size of the file.
+  ASIO_DECL int align(implementation_type& impl);
 
   // Synchronise the file to disk.
   ASIO_DECL asio::error_code sync_all(implementation_type& impl,

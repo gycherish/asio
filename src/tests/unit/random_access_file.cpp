@@ -128,6 +128,9 @@ void test()
     file1.resize(asio::uint64_t(0));
     file1.resize(asio::uint64_t(0), ec);
 
+    int align1 = file1.align();
+    (void)align1;
+
     file1.sync_all();
     file1.sync_all(ec);
 

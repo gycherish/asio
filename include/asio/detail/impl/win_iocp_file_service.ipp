@@ -117,9 +117,12 @@ asio::error_code win_iocp_file_service::open(
     flags |= FILE_FLAG_RANDOM_ACCESS;
   if ((open_flags & file_base::sync_all_on_write) != 0)
     flags |= FILE_FLAG_WRITE_THROUGH;
-  if ((open_flags & file_base::direct) != 0)
+  if ((open_flags & file_base::direct) != 0) {
     flags |= FILE_FLAG_NO_BUFFERING;
+    impl.is_direct_ = true;
+  }
 
+  impl.path_ = path;
   impl.offset_ = 0;
   HANDLE handle = ::CreateFileW(wide_path.get(),
       access, share, 0, disposition, flags, 0);
@@ -226,6 +229,32 @@ asio::error_code win_iocp_file_service::resize(
     ASIO_ERROR_LOCATION(ec);
     return ec;
   }
+}
+
+int win_iocp_file_service::align(win_iocp_file_service::implementation_type& impl)
+{
+  // return cached align
+  if (impl.align_ > -1) {
+    return impl.align_;
+  }
+
+  if (!impl.is_direct_) {
+    impl.align_ = 0;
+    return impl.align_;
+  }
+
+  impl.align_ = 512;
+  char path[128] = {};
+  if (GetVolumePathNameA(impl.path_.c_str(), path, sizeof(path))) {
+    DWORD sectors_per_cluster = 0;
+    DWORD bytes_per_sector = 0;
+    DWORD free_clusters = 0;
+    DWORD total_clusters = 0;
+    if (GetDiskFreeSpaceA(path, &sectors_per_cluster, &bytes_per_sector, &free_clusters, &total_clusters)) {
+      impl.align_ = bytes_per_sector;
+    }
+  }
+  return impl.align_;
 }
 
 asio::error_code win_iocp_file_service::sync_all(

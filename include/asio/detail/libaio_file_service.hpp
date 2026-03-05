@@ -44,6 +44,7 @@ public:
         int descriptor_{-1};
         descriptor_ops::state_type state_{0};
         libaio_service::per_io_object_data io_object_data_{nullptr};
+        int align_{-1};
         bool is_stream_{false};
         uint64_t offset_{0};
     };
@@ -83,6 +84,8 @@ public:
     ASIO_DECL uint64_t size(const implementation_type& impl, asio::error_code& ec) const;
 
     ASIO_DECL asio::error_code resize(implementation_type& impl, uint64_t n, asio::error_code& ec);
+
+    ASIO_DECL int align(implementation_type& impl);
 
     ASIO_DECL asio::error_code sync_all(implementation_type& impl, asio::error_code& ec);
 
