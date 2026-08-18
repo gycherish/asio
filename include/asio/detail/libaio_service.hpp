@@ -22,10 +22,10 @@
 #include "asio/execution_context.hpp"
 #include "asio/detail/atomic_count.hpp"
 #include "asio/detail/conditionally_enabled_mutex.hpp"
-#include "asio/detail/push_options.hpp"
 #include "asio/detail/libaio_operation.hpp"
 #include "asio/detail/object_pool.hpp"
 #include "asio/detail/reactor.hpp"
+#include "asio/detail/slim_mutex.hpp"
 
 #include "asio/detail/push_options.hpp"
 
@@ -34,7 +34,7 @@ namespace detail {
 
 class libaio_service : public execution_context_service_base<libaio_service> {
 private:
-    using mutex = conditionally_enabled_mutex;
+    using mutex = conditionally_enabled_mutex<slim_mutex>;
 public:
     enum op_type { read_op = 0, write_op = 1, max_ops = 2};
 
