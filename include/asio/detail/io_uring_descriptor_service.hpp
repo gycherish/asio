@@ -441,7 +441,7 @@ public:
     ASIO_HANDLER_CREATION((io_uring_service_.context(), *p.p,
           "descriptor", &impl, impl.descriptor_, "async_write_some"));
 
-    start_op(impl, io_uring_service::write_op, p.p, is_continuation,
+    start_parallel_op(impl, io_uring_service::write_op, p.p, is_continuation,
         buffer_sequence_adapter<asio::const_buffer,
           ConstBufferSequence>::all_empty(buffers));
     p.v = p.p = 0;
@@ -628,7 +628,7 @@ public:
     ASIO_HANDLER_CREATION((io_uring_service_.context(), *p.p,
           "descriptor", &impl, impl.descriptor_, "async_read_some"));
 
-    start_op(impl, io_uring_service::read_op, p.p, is_continuation,
+    start_parallel_op(impl, io_uring_service::read_op, p.p, is_continuation,
         buffer_sequence_adapter<asio::mutable_buffer,
           MutableBufferSequence>::all_empty(buffers));
     p.v = p.p = 0;
@@ -645,6 +645,11 @@ public:
 private:
   // Start the asynchronous operation.
   ASIO_DECL void start_op(implementation_type& impl, int op_type,
+      io_uring_operation* op, bool is_continuation, bool noop);
+
+  // Start an asynchronous operation that need not be ordered with respect to
+  // other operations on the descriptor.
+  ASIO_DECL void start_parallel_op(implementation_type& impl, int op_type,
       io_uring_operation* op, bool is_continuation, bool noop);
 
   // Helper class used to implement per-operation cancellation

@@ -96,6 +96,7 @@ io_uring_service::io_uring_service(asio::execution_context& ctx)
         config(ctx).get("reactor", "registration_locking", true)),
     registered_io_objects_(execution_context::allocator<void>(ctx),
         config(ctx).get("reactor", "preallocated_io_objects", 0U),
+        execution_context::allocator<void>(ctx),
         io_locking_, io_locking_spin_count_),
     reactor_(use_service<reactor>(ctx)),
     reactor_data_(),
@@ -140,12 +141,14 @@ void io_uring_service::shutdown()
       if (!io_obj->queues_[i].op_queue_.empty())
       {
         ops.push(io_obj->queues_[i].op_queue_);
-        std::size_t ring_index = io_obj->queues_[i].first_op_ring_index_;
-        mutex::scoped_lock cancel_lock(rings_[ring_index].mutex_);
-        if (::io_uring_sqe* sqe = get_sqe(ring_index))
-          ::io_uring_prep_cancel(sqe, &io_obj->queues_[i], 0);
-        submit_sqes(ring_index);
+        cancel_queue_head(&io_obj->queues_[i]);
       }
+    }
+    while (io_queue* io_q = io_obj->parallel_queues_.first())
+    {
+      ops.push(io_q->op_queue_);
+      cancel_queue_head(io_q);
+      io_obj->parallel_queues_.free(io_q);
     }
     io_obj->shutdown_ = true;
     registered_io_objects_.free(io_obj);
@@ -203,12 +206,14 @@ void io_uring_service::notify_fork(
           if (!io_obj->queues_[i].op_queue_.empty()
               && !io_obj->queues_[i].cancel_requested_)
           {
-            std::size_t ring_index = io_obj->queues_[i].first_op_ring_index_;
-            mutex::scoped_lock lock(rings_[ring_index].mutex_);
-            if (::io_uring_sqe* sqe = get_sqe(ring_index))
-              ::io_uring_prep_cancel(sqe, &io_obj->queues_[i], 0);
-            submit_sqes(ring_index);
+            cancel_queue_head(&io_obj->queues_[i]);
           }
+        }
+        for (io_queue* io_q = io_obj->parallel_queues_.first();
+            io_q != 0; io_q = io_q->next_)
+        {
+          if (!io_q->cancel_requested_)
+            cancel_queue_head(io_q);
         }
       }
 
@@ -388,33 +393,50 @@ void io_uring_service::start_op(int op_type,
     }
     else
     {
-      std::size_t ring_index = current_ring_index();
-      io_obj->queues_[op_type].op_queue_.push(op);
-      io_obj->queues_[op_type].first_op_ring_index_ = ring_index;
-      io_object_lock.unlock();
-      mutex::scoped_lock lock(rings_[ring_index].mutex_);
-      if (::io_uring_sqe* sqe = get_sqe(ring_index))
-      {
-        op->prepare(sqe);
-        ::io_uring_sqe_set_data(sqe, &io_obj->queues_[op_type]);
-#if defined(ASIO_HAS_THREAD_SANITIZER)
-        __tsan_release(&io_obj->queues_[op_type]);
-#endif // defined(ASIO_HAS_THREAD_SANITIZER)
-        scheduler_.work_started();
-        post_submit_sqes_op(lock, ring_index);
-      }
-      else
-      {
-        lock.unlock();
-        io_obj->queues_[op_type].set_result(-ENOBUFS);
-        post_immediate_completion(&io_obj->queues_[op_type], is_continuation);
-      }
+      do_start_op(io_object_lock,
+          &io_obj->queues_[op_type], op, is_continuation);
     }
   }
   else
   {
     io_obj->queues_[op_type].op_queue_.push(op);
     scheduler_.work_started();
+  }
+}
+
+void io_uring_service::start_parallel_op(int op_type,
+    io_uring_service::per_io_object_data& io_obj,
+    io_uring_operation* op, bool is_continuation)
+{
+  if (!io_obj)
+  {
+    op->ec_ = asio::error::bad_descriptor;
+    post_immediate_completion(op, is_continuation);
+    return;
+  }
+
+  mutex::scoped_lock io_object_lock(io_obj->mutex_);
+
+  if (io_obj->shutdown_)
+  {
+    io_object_lock.unlock();
+    post_immediate_completion(op, is_continuation);
+    return;
+  }
+
+  if (op->perform(false))
+  {
+    io_object_lock.unlock();
+    scheduler_.post_immediate_completion(op, is_continuation);
+  }
+  else
+  {
+    io_queue* io_q = io_obj->parallel_queues_.alloc();
+    io_q->io_object_ = io_obj;
+    io_q->cancel_requested_ = false;
+    io_q->parallel_ = true;
+    io_q->op_type_ = op_type;
+    do_start_op(io_object_lock, io_q, op, is_continuation);
   }
 }
 
@@ -453,14 +475,7 @@ void io_uring_service::cancel_ops_by_key(
         if (!io_obj->queues_[op_type].cancel_requested_)
         {
           io_obj->queues_[op_type].cancel_requested_ = true;
-          std::size_t ring_index =
-            io_obj->queues_[op_type].first_op_ring_index_;
-          mutex::scoped_lock lock(rings_[ring_index].mutex_);
-          if (::io_uring_sqe* sqe = get_sqe(ring_index))
-          {
-            ::io_uring_prep_cancel(sqe, &io_obj->queues_[op_type], 0);
-            submit_sqes(ring_index);
-          }
+          cancel_queue_head(&io_obj->queues_[op_type]);
         }
       }
       else
@@ -474,6 +489,20 @@ void io_uring_service::cancel_ops_by_key(
     first = false;
   }
   io_obj->queues_[op_type].op_queue_.push(other_ops);
+
+  // Parallel operations are always in flight, so cancellation can only be
+  // requested.
+  for (io_queue* io_q = io_obj->parallel_queues_.first();
+      io_q != 0; io_q = io_q->next_)
+  {
+    if (io_q->op_type_ == op_type
+        && io_q->op_queue_.front()->cancellation_key_ == cancellation_key
+        && !io_q->cancel_requested_)
+    {
+      io_q->cancel_requested_ = true;
+      cancel_queue_head(io_q);
+    }
+  }
 
   io_object_lock.unlock();
 
@@ -916,7 +945,9 @@ void io_uring_service::register_with_reactor()
 io_uring_service::io_object* io_uring_service::allocate_io_object()
 {
   mutex::scoped_lock registration_lock(registration_mutex_);
-  return registered_io_objects_.alloc(io_locking_, io_locking_spin_count_);
+  return registered_io_objects_.alloc(
+      execution_context::allocator<void>(context()),
+      io_locking_, io_locking_spin_count_);
 }
 
 void io_uring_service::free_io_object(io_uring_service::io_object* io_obj)
@@ -954,16 +985,58 @@ bool io_uring_service::do_cancel_ops(
           && !io_obj->queues_[i].cancel_requested_)
       {
         io_obj->queues_[i].cancel_requested_ = true;
-        std::size_t ring_index = io_obj->queues_[i].first_op_ring_index_;
-        mutex::scoped_lock lock(rings_[ring_index].mutex_);
-        if (::io_uring_sqe* sqe = get_sqe(ring_index))
-          ::io_uring_prep_cancel(sqe, &io_obj->queues_[i], 0);
-        submit_sqes(ring_index);
+        cancel_queue_head(&io_obj->queues_[i]);
       }
     }
   }
 
+  for (io_queue* io_q = io_obj->parallel_queues_.first();
+      io_q != 0; io_q = io_q->next_)
+  {
+    cancel_op = true;
+    if (!io_q->cancel_requested_)
+    {
+      io_q->cancel_requested_ = true;
+      cancel_queue_head(io_q);
+    }
+  }
+
   return cancel_op;
+}
+
+void io_uring_service::do_start_op(mutex::scoped_lock& io_object_lock,
+    io_queue* io_q, io_uring_operation* op, bool is_continuation)
+{
+  std::size_t ring_index = current_ring_index();
+  io_q->op_queue_.push(op);
+  io_q->first_op_ring_index_ = ring_index;
+  io_object_lock.unlock();
+  mutex::scoped_lock lock(rings_[ring_index].mutex_);
+  if (::io_uring_sqe* sqe = get_sqe(ring_index))
+  {
+    op->prepare(sqe);
+    ::io_uring_sqe_set_data(sqe, io_q);
+#if defined(ASIO_HAS_THREAD_SANITIZER)
+    __tsan_release(io_q);
+#endif // defined(ASIO_HAS_THREAD_SANITIZER)
+    scheduler_.work_started();
+    post_submit_sqes_op(lock, ring_index);
+  }
+  else
+  {
+    lock.unlock();
+    io_q->set_result(-ENOBUFS);
+    post_immediate_completion(io_q, is_continuation);
+  }
+}
+
+void io_uring_service::cancel_queue_head(io_queue* io_q)
+{
+  std::size_t ring_index = io_q->first_op_ring_index_;
+  mutex::scoped_lock lock(rings_[ring_index].mutex_);
+  if (::io_uring_sqe* sqe = get_sqe(ring_index))
+    ::io_uring_prep_cancel(sqe, io_q, 0);
+  submit_sqes(ring_index);
 }
 
 void io_uring_service::do_add_timer_queue(timer_queue_base& queue)
@@ -1114,7 +1187,8 @@ void io_uring_service::submit_sqes_op::do_complete(void* owner, operation* base,
 }
 
 io_uring_service::io_queue::io_queue()
-  : operation(&io_uring_service::io_queue::do_complete)
+  : operation(&io_uring_service::io_queue::do_complete),
+    parallel_(false)
 {
 }
 
@@ -1220,6 +1294,10 @@ operation* io_uring_service::io_queue::perform_io(int result)
     }
   }
 
+  // A parallel queue is returned to the pool once its operation is complete.
+  if (parallel_ && op_queue_.empty())
+    io_object_->parallel_queues_.free(this);
+
   // The last operation to complete on a shut down object must free it.
   if (io_object_->shutdown_)
   {
@@ -1227,6 +1305,8 @@ operation* io_uring_service::io_queue::perform_io(int result)
     for (int i = 0; i < max_ops; ++i)
       if (!io_object_->queues_[i].op_queue_.empty())
         io_cleanup.io_object_to_free_ = 0;
+    if (io_object_->parallel_queues_.first())
+      io_cleanup.io_object_to_free_ = 0;
   }
 
   // The first operation will be returned for completion now. The others will
@@ -1250,8 +1330,10 @@ void io_uring_service::io_queue::do_complete(void* owner, operation* base,
   }
 }
 
-io_uring_service::io_object::io_object(bool locking, int spin_count)
-  : mutex_(locking, spin_count)
+io_uring_service::io_object::io_object(
+    const execution_context::allocator<void>& a, bool locking, int spin_count)
+  : mutex_(locking, spin_count),
+    parallel_queues_(a, 0)
 {
 }
 

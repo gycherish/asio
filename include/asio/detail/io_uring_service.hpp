@@ -72,17 +72,30 @@ public:
 
   struct io_object;
 
-  // An I/O queue stores operations that must run serially.
+  // An I/O queue stores operations that must run serially. A parallel queue
+  // instead holds a single operation that need not be ordered with respect to
+  // other operations on the same I/O object, such as a positional read or
+  // write, so that any number of such operations may be in flight at once.
   class io_queue : operation
   {
     friend class io_uring_service;
+    friend class object_pool<io_queue, execution_context::allocator<void>>;
+
+    // Used by the I/O object's pool of parallel queues.
+    io_queue* next_;
+    io_queue* prev_;
 
     io_object* io_object_;
     op_queue<io_uring_operation> op_queue_;
     bool cancel_requested_;
     std::size_t first_op_ring_index_;
+    bool parallel_;
+    int op_type_;
 
+  public:
     ASIO_DECL io_queue();
+
+  private:
     void set_result(int r) { task_result_ = static_cast<unsigned>(r); }
     ASIO_DECL operation* perform_io(int result);
     ASIO_DECL static void do_complete(void* owner, operation* base,
@@ -100,7 +113,12 @@ public:
     io_queue queues_[max_ops];
     bool shutdown_;
 
-    ASIO_DECL io_object(bool locking, int spin_count);
+    // The parallel queues, each of which is live while its operation is
+    // outstanding.
+    object_pool<io_queue, execution_context::allocator<void>> parallel_queues_;
+
+    ASIO_DECL io_object(const execution_context::allocator<void>& a,
+        bool locking, int spin_count);
   };
 
   // Per I/O object data.
@@ -141,6 +159,13 @@ public:
   // Start a new operation. The operation will be prepared and submitted to the
   // io_uring when it is at the head of its I/O operation queue.
   ASIO_DECL void start_op(int op_type, per_io_object_data& io_obj,
+      io_uring_operation* op, bool is_continuation);
+
+  // Start a new operation that need not be ordered with respect to other
+  // operations on the I/O object. The operation is given a parallel queue of
+  // its own, so it will be prepared and submitted to the io_uring without
+  // waiting for any other operation to complete.
+  ASIO_DECL void start_parallel_op(int op_type, per_io_object_data& io_obj,
       io_uring_operation* op, bool is_continuation);
 
   // Cancel all operations associated with the given I/O object. The handlers
@@ -228,6 +253,16 @@ private:
 
   // Free an existing I/O object.
   ASIO_DECL void free_io_object(io_object* s);
+
+  // Helper function to submit the operation at the head of an otherwise empty
+  // queue. The I/O object's mutex must be held on entry, and is released
+  // before the operation is submitted.
+  ASIO_DECL void do_start_op(mutex::scoped_lock& io_object_lock,
+      io_queue* io_q, io_uring_operation* op, bool is_continuation);
+
+  // Helper function to request cancellation of the operation at the head of a
+  // queue, which is in flight on the ring where it was submitted.
+  ASIO_DECL void cancel_queue_head(io_queue* io_q);
 
   // Helper function to cancel all operations associated with the given I/O
   // object. This function must be called while the I/O object's mutex is held.

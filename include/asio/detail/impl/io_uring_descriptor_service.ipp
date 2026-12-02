@@ -196,6 +196,21 @@ void io_uring_descriptor_service::start_op(
   }
 }
 
+void io_uring_descriptor_service::start_parallel_op(
+    io_uring_descriptor_service::implementation_type& impl,
+    int op_type, io_uring_operation* op, bool is_continuation, bool noop)
+{
+  if (!noop)
+  {
+    io_uring_service_.start_parallel_op(op_type,
+        impl.io_object_data_, op, is_continuation);
+  }
+  else
+  {
+    io_uring_service_.post_immediate_completion(op, is_continuation);
+  }
+}
+
 } // namespace detail
 ASIO_INLINE_NAMESPACE_END
 } // namespace asio
