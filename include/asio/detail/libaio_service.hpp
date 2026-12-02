@@ -36,18 +36,24 @@ class libaio_service : public execution_context_service_base<libaio_service> {
 private:
     using mutex = conditionally_enabled_mutex<slim_mutex>;
 public:
-    enum op_type { read_op = 0, write_op = 1, max_ops = 2};
-
     struct io_object;
-    class io_queue : operation {
+    // Tracks one operation from submission to completion. The iocb's data
+    // points here, so the completion event leads back to the operation.
+    class io_slot : operation {
         friend class libaio_service;
+        friend class object_pool<io_slot, execution_context::allocator<void>>;
+        // used by object_pool
+        io_slot* next_{nullptr};
+        io_slot* prev_{nullptr};
+
         io_object* io_object_{nullptr};
-        // only the first op in the queue is submitted to libaio, all
-        // others must be queued for later to submit
-        op_queue<libaio_operation> op_queue_;
+        libaio_operation* op_{nullptr};
         bool cancel_requested_{false};
 
-        ASIO_DECL io_queue();
+    public:
+        ASIO_DECL io_slot();
+
+    private:
         ASIO_DECL void set_result(int r) { task_result_ = static_cast<unsigned>(r); }
         ASIO_DECL operation* perform_io(int result);
         ASIO_DECL static void do_complete(void* owner, operation* base, int error_value, std::size_t bytes_transferred);
@@ -60,10 +66,13 @@ public:
 
         mutex mutex_;
         libaio_service* service_;
-        io_queue queues_[max_ops];
+        // Every operation carries its own offset, so none waits for another:
+        // each is submitted at once and holds a slot until it completes.
+        object_pool<io_slot, execution_context::allocator<void>> slots_;
         bool shutdown_;
 
-        ASIO_DECL io_object(bool locking, int spin_count) : mutex_(locking, spin_count) {}
+        ASIO_DECL io_object(const execution_context::allocator<void>& a, bool locking, int spin_count)
+            : mutex_(locking, spin_count), slots_(a, 0) {}
     };
     using per_io_object_data = io_object*;
 
@@ -82,16 +91,17 @@ public:
 
     ASIO_DECL void post_immediate_completion(operation* op, bool is_continuation);
 
-    ASIO_DECL void start_op(int op_type, per_io_object_data& io_obj, libaio_operation* op, bool is_continuation);
+    ASIO_DECL void start_op(per_io_object_data& io_obj, libaio_operation* op, bool is_continuation);
     ASIO_DECL void cancel_ops(per_io_object_data& io_obj);
-    ASIO_DECL void cancel_op(per_io_object_data& io_obj, int op_type, void* cancel_key);
+    ASIO_DECL void cancel_op(per_io_object_data& io_obj, void* cancel_key);
 
     ASIO_DECL void reap_io(op_queue<operation>& ops);
 
 private:
     ASIO_DECL void submit_ops();
     ASIO_DECL void post_submit_op(mutex::scoped_lock& lock);
-    ASIO_DECL bool do_cancel_ops(per_io_object_data& io_obj, op_queue<operation>& ops);
+    ASIO_DECL bool do_cancel_ops(per_io_object_data& io_obj);
+    ASIO_DECL void cancel_slot(io_slot* slot);
     ASIO_DECL void do_cancel(libaio_operation* op);
 
     ASIO_DECL void init_libaio();

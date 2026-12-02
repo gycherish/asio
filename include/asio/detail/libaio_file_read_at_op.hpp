@@ -79,12 +79,12 @@ public:
           work_(handler_, io_ex)
     {}
 
-    static void do_complete(void* owner, operation* base, int error_value, std::size_t) {
+    static void do_complete(void* owner, operation* base, int, std::size_t) {
         ASIO_ASSUME(base != 0);
 
         // mark as eof
         libaio_file_read_at_op* o(static_cast<libaio_file_read_at_op*>(base));
-        if (!error_value && o->bytes_transferred_ == 0) {
+        if (!o->ec_ && o->bytes_transferred_ == 0) {
             o->ec_ = asio::error::eof;
         }
 

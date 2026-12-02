@@ -19,6 +19,7 @@
 
 #if defined(ASIO_HAS_AIO) && defined(ASIO_HAS_EVENTFD)
 
+#include <algorithm>
 #include "asio/detail/libaio_service.hpp"
 
 #include "asio/detail/push_options.hpp"
@@ -71,7 +72,7 @@ libaio_service::libaio_service(asio::execution_context &ctx)
       registration_mutex_(mutex_.enabled()),
       registered_io_objects_(execution_context::allocator<void>(ctx),
             config(ctx).get("reactor", "preallocated_io_objects", 0),
-            io_locking_, io_locking_spin_count_),
+            execution_context::allocator<void>(ctx), io_locking_, io_locking_spin_count_),
       reactor_(use_service<reactor>(ctx)) 
 {
     reactor_.init_task();
@@ -92,32 +93,31 @@ libaio_service::~libaio_service() {
 void libaio_service::shutdown() {
     mutex::scoped_lock lock(mutex_);
     shutdown_ = true;
+    // operations not yet submitted are abandoned with the others below
+    pending_submit_ops_.clear();
     lock.unlock();
 
     op_queue<operation> ops;
     while (io_object *io_obj = registered_io_objects_.first()) {
-        for (int i = 0; i < max_ops; ++i) {
-            if (io_obj->queues_[i].op_queue_.empty()) {
-                continue;
-            }
-            do_cancel(io_obj->queues_[i].op_queue_.front());
-            ops.push(io_obj->queues_[i].op_queue_);
+        while (io_slot* slot = io_obj->slots_.first()) {
+            do_cancel(slot->op_);
+            ops.push(slot->op_);
+            io_obj->slots_.free(slot);
         }
         io_obj->shutdown_ = true;
         registered_io_objects_.free(io_obj);
     }
 
-    // wait for all operations to be cancelled
+    // the kernel may still be writing to the buffers of submitted operations
     while (outstanding_op_cnt_ > 0) {
         ::io_event evs[8];
-        auto res = ::io_getevents(aio_, 0, 8, evs, nullptr);
+        auto res = ::io_getevents(aio_, 1, 8, evs, nullptr);
         if (res > 0) {
             decrement(outstanding_op_cnt_, res);
         }
-        if (res == -EINTR) {
-            continue;
+        else if (res != -EINTR) {
+            break;
         }
-        break;
     }
 
     // discard all operations
@@ -128,41 +128,41 @@ void libaio_service::notify_fork(execution_context::fork_event event) {
     switch (event) {
     case execution_context::fork_prepare: {
         mutex::scoped_lock registration_lock(registration_mutex_);
-        while (io_object *io_obj = registered_io_objects_.first()) {
+        for (io_object* io_obj = registered_io_objects_.first(); io_obj; io_obj = io_obj->next_) {
             mutex::scoped_lock io_object_lock(io_obj->mutex_);
-            for (int i = 0; i < max_ops; ++i) {
-                if (io_obj->queues_[i].op_queue_.empty() || io_obj->queues_[i].cancel_requested_) {
-                    continue;
+            for (io_slot* slot = io_obj->slots_.first(); slot; slot = slot->next_) {
+                if (!slot->cancel_requested_) {
+                    do_cancel(slot->op_);
                 }
-                // cancel op
-                do_cancel(io_obj->queues_[i].op_queue_.front());
             }
         }
+        registration_lock.unlock();
         op_queue<operation> ops;
-        // wait for all operations to be cancelled
+        // wait for every submitted operation, those not yet submitted are
+        // submitted after the fork
         while (outstanding_op_cnt_ > 0) {
             ::io_event evs[8];
-            auto res = ::io_getevents(aio_, 0, 8, evs, nullptr);
+            auto res = ::io_getevents(aio_, 1, 8, evs, nullptr);
             if (res > 0) {
                 decrement(outstanding_op_cnt_, res);
                 for (int i = 0; i < res; ++i) {
-                    io_queue* io_q = static_cast<io_queue*>(evs[i].data);
-                    io_q->set_result(evs[i].res);
-                    ops.push(io_q);
+                    io_slot* slot = static_cast<io_slot*>(evs[i].data);
+                    slot->set_result(evs[i].res);
+                    ops.push(slot);
                 }
-                continue;
             }
-            if (res == -EINTR) {
-                continue;
+            else if (res != -EINTR) {
+                break;
             }
-            break;
         }
         scheduler_.post_deferred_completions(ops);
         register_with_reactor();
         break;
     }
     case execution_context::fork_child: {
-        ::io_destroy(aio_);
+        // the child does not inherit the aio context, and io_setup needs a
+        // null handle
+        aio_ = nullptr;
         init_libaio();
         register_with_reactor();
         break;
@@ -179,10 +179,6 @@ void libaio_service::register_io_object(per_io_object_data& io_obj) {
     mutex::scoped_lock io_object_lock(io_obj->mutex_);
     io_obj->service_ = this;
     io_obj->shutdown_ = false;
-    for (int i = 0; i < max_ops; ++i) {
-        io_obj->queues_[i].io_object_ = io_obj;
-        io_obj->queues_[i].cancel_requested_ = false;
-    }
 }
 
 void libaio_service::deregister_io_object(per_io_object_data& io_obj) {
@@ -192,11 +188,9 @@ void libaio_service::deregister_io_object(per_io_object_data& io_obj) {
 
     mutex::scoped_lock io_object_lock(io_obj->mutex_);
     if (!io_obj->shutdown_) {
-        op_queue<operation> ops;
-        bool need_cancel = do_cancel_ops(io_obj, ops);
+        bool need_cancel = do_cancel_ops(io_obj);
         io_obj->shutdown_ = true;
         io_object_lock.unlock();
-        scheduler_.post_deferred_completions(ops);
         // avoid free by user
         if (need_cancel) {
             io_obj = nullptr;
@@ -218,7 +212,7 @@ void libaio_service::post_immediate_completion(operation* op, bool is_continuati
     scheduler_.post_immediate_completion(op, is_continuation);
 }
 
-void libaio_service::start_op(int op_type, per_io_object_data& io_obj, libaio_operation* op, bool is_continuation) {
+void libaio_service::start_op(per_io_object_data& io_obj, libaio_operation* op, bool is_continuation) {
     if (!io_obj) {
         op->ec_ = asio::error::bad_descriptor;
         post_immediate_completion(op, is_continuation);
@@ -232,29 +226,18 @@ void libaio_service::start_op(int op_type, per_io_object_data& io_obj, libaio_op
         return;
     }
 
-    if (io_obj->queues_[op_type].op_queue_.empty()) {
-        io_obj->queues_[op_type].op_queue_.push(op);
-        io_object_lock.unlock();
-        mutex::scoped_lock lock(mutex_);
-        if (outstanding_op_cnt_ < aio_queue_size) {
-            increment(outstanding_op_cnt_, 1);
-            op->prepare(&io_obj->queues_[op_type]);
-            ::io_set_eventfd(&op->iocb_, event_fd_);
-            scheduler_.work_started();
-            pending_submit_ops_.push_back(&op->iocb_);
-            post_submit_op(lock);
-        }
-        else {
-            lock.unlock();
-            // try submit later
-            io_obj->queues_[op_type].set_result(-ENOBUFS);
-            post_immediate_completion(&io_obj->queues_[op_type], is_continuation);
-        }
-    }
-    else {
-        io_obj->queues_[op_type].op_queue_.push(op);
-        scheduler_.work_started();
-    }
+    io_slot* slot = io_obj->slots_.alloc();
+    slot->io_object_ = io_obj;
+    slot->op_ = op;
+    slot->cancel_requested_ = false;
+    io_object_lock.unlock();
+
+    mutex::scoped_lock lock(mutex_);
+    op->prepare(slot);
+    ::io_set_eventfd(&op->iocb_, event_fd_);
+    scheduler_.work_started();
+    pending_submit_ops_.push_back(&op->iocb_);
+    post_submit_op(lock);
 }
 
 void libaio_service::cancel_ops(per_io_object_data& io_obj) {
@@ -263,44 +246,20 @@ void libaio_service::cancel_ops(per_io_object_data& io_obj) {
     }
 
     mutex::scoped_lock io_object_lock(io_obj->mutex_);
-    op_queue<operation> ops;
-    do_cancel_ops(io_obj, ops);
-    io_object_lock.unlock();
-    scheduler_.post_deferred_completions(ops);
+    do_cancel_ops(io_obj);
 }
 
-void libaio_service::cancel_op(per_io_object_data& io_obj, int op_type, void* cancel_key) {
+void libaio_service::cancel_op(per_io_object_data& io_obj, void* cancel_key) {
     if (!io_obj) {
         return;
     }
 
     mutex::scoped_lock io_object_lock(io_obj->mutex_);
-    bool first = true;
-    op_queue<operation> ops;
-    op_queue<libaio_operation> other_ops;
-    while (libaio_operation* op = io_obj->queues_[op_type].op_queue_.front()) {
-        io_obj->queues_[op_type].op_queue_.pop();
-        if (&op->iocb_ == cancel_key) {
-            if (first) {
-                other_ops.push(op);
-                if (!io_obj->queues_[op_type].cancel_requested_) {
-                    io_obj->queues_[op_type].cancel_requested_ = true;
-                    do_cancel(op);
-                }
-            }
-            else {
-                op->ec_ = asio::error::operation_aborted;
-                ops.push(op);
-            }
+    for (io_slot* slot = io_obj->slots_.first(); slot; slot = slot->next_) {
+        if (&slot->op_->iocb_ == cancel_key && !slot->cancel_requested_) {
+            cancel_slot(slot);
         }
-        else {
-            other_ops.push(op);
-        }
-        first = false;
     }
-    io_obj->queues_[op_type].op_queue_.push(other_ops);
-    io_object_lock.unlock();
-    scheduler_.post_deferred_completions(ops);
 }
 
 void libaio_service::reap_io(op_queue<operation>& ops) {
@@ -313,9 +272,9 @@ void libaio_service::reap_io(op_queue<operation>& ops) {
         if (res > 0) {
             decrement(outstanding_op_cnt_, res);
             for (int i = 0; i < res; ++i) {
-                io_queue* io_q = static_cast<io_queue*>(evs[i].data);
-                io_q->set_result(evs[i].res);
-                ops.push(io_q);
+                io_slot* slot = static_cast<io_slot*>(evs[i].data);
+                slot->set_result(evs[i].res);
+                ops.push(slot);
             }
             continue;
         }
@@ -324,14 +283,37 @@ void libaio_service::reap_io(op_queue<operation>& ops) {
         }
         break;
     }
+
+    // the completions make room for operations waiting to be submitted
+    mutex::scoped_lock lock(mutex_);
+    submit_ops();
 }
 
 void libaio_service::submit_ops() {
-    if (!pending_submit_ops_.empty()) {
-        auto res = ::io_submit(aio_, pending_submit_ops_.size(), pending_submit_ops_.data());
-        // may not submit all ops
+    while (!pending_submit_ops_.empty()) {
+        long room = aio_queue_size - outstanding_op_cnt_;
+        if (room <= 0) {
+            // submitted by reap_io once operations complete
+            break;
+        }
+        long n = static_cast<long>(pending_submit_ops_.size());
+        if (n > room) {
+            n = room;
+        }
+        auto res = ::io_submit(aio_, n, pending_submit_ops_.data());
         if (res > 0) {
+            increment(outstanding_op_cnt_, res);
             pending_submit_ops_.erase(pending_submit_ops_.begin(), pending_submit_ops_.begin() + res);
+        }
+        else if (res == 0 || res == -EAGAIN) {
+            break;
+        }
+        else {
+            // the first operation was rejected
+            io_slot* slot = static_cast<io_slot*>(pending_submit_ops_.front()->data);
+            pending_submit_ops_.erase(pending_submit_ops_.begin());
+            slot->set_result(res);
+            scheduler_.post_deferred_completion(slot);
         }
     }
 }
@@ -347,30 +329,30 @@ void libaio_service::post_submit_op(mutex::scoped_lock& lock) {
     }
 }
 
-bool libaio_service::do_cancel_ops(per_io_object_data& io_obj, op_queue<operation>& ops) {
+bool libaio_service::do_cancel_ops(per_io_object_data& io_obj) {
     bool need_cancel = false;
-    for (int i = 0; i < max_ops; ++i) {
-        if (libaio_operation* first_op = io_obj->queues_[i].op_queue_.front(); first_op) {
-            need_cancel = true;
-            io_obj->queues_[i].op_queue_.pop();
-            while (libaio_operation* op = io_obj->queues_[i].op_queue_.front()) {
-                op->ec_ = asio::error::operation_aborted;
-                io_obj->queues_[i].op_queue_.pop();
-                ops.push(op);
-            }
-            io_obj->queues_[i].op_queue_.push(first_op);
-        }
-    }
-
-    if (need_cancel) {
-        for (int i = 0; i < max_ops; ++i) {
-            if (!io_obj->queues_[i].op_queue_.empty() && !io_obj->queues_[i].cancel_requested_) {
-                io_obj->queues_[i].cancel_requested_ = true;
-                do_cancel(io_obj->queues_[i].op_queue_.front());
-            }
+    for (io_slot* slot = io_obj->slots_.first(); slot; slot = slot->next_) {
+        need_cancel = true;
+        if (!slot->cancel_requested_) {
+            cancel_slot(slot);
         }
     }
     return need_cancel;
+}
+
+void libaio_service::cancel_slot(io_slot* slot) {
+    slot->cancel_requested_ = true;
+    mutex::scoped_lock lock(mutex_);
+    auto it = std::find(pending_submit_ops_.begin(), pending_submit_ops_.end(), &slot->op_->iocb_);
+    if (it != pending_submit_ops_.end()) {
+        // not submitted yet, so it is aborted here
+        pending_submit_ops_.erase(it);
+        slot->set_result(-ECANCELED);
+        scheduler_.post_deferred_completion(slot);
+        return;
+    }
+    lock.unlock();
+    do_cancel(slot->op_);
 }
 
 void libaio_service::do_cancel(libaio_operation* op) {
@@ -409,7 +391,7 @@ void libaio_service::register_with_reactor() {
 
 libaio_service::io_object* libaio_service::allocate_io_object() {
     mutex::scoped_lock registration_lock(registration_mutex_);
-    return registered_io_objects_.alloc(io_locking_, io_locking_spin_count_);
+    return registered_io_objects_.alloc(execution_context::allocator<void>(context()), io_locking_, io_locking_spin_count_);
 }
 
 void libaio_service::free_io_object(io_object* io_obj) {
@@ -443,59 +425,38 @@ struct libaio_service::perform_io_cleanup_on_block_exit {
     operation* first_op_;
 };
 
-libaio_service::io_queue::io_queue() 
-    : operation(&libaio_service::io_queue::do_complete) {}
+libaio_service::io_slot::io_slot()
+    : operation(&libaio_service::io_slot::do_complete) {}
 
-operation* libaio_service::io_queue::perform_io(int result) {
-    perform_io_cleanup_on_block_exit io_cleanup(io_object_->service_);
-    mutex::scoped_lock io_object_lock(io_object_->mutex_);
+operation* libaio_service::io_slot::perform_io(int result) {
+    io_object* io_obj = io_object_;
+    perform_io_cleanup_on_block_exit io_cleanup(io_obj->service_);
+    mutex::scoped_lock io_object_lock(io_obj->mutex_);
     if (result != -ECANCELED || cancel_requested_) {
-        if (auto op = op_queue_.front(); op) {
-            if (result < 0) {
-                op->ec_.assign(-result, asio::error::get_system_category());
-                op->bytes_transferred_ = 0;
-            }
-            else {
-                op->ec_.assign(0, op->ec_.category());
-                op->bytes_transferred_ = static_cast<std::size_t>(result);
-            }
-            op_queue_.pop();
-            io_cleanup.ops_.push(op);
-        }
-    }
-
-    cancel_requested_ = false;
-
-    // submit next op
-    if (!op_queue_.empty()) {
-        libaio_service* service = io_object_->service_;
-        mutex::scoped_lock lock(service->mutex_);
-        auto op = op_queue_.front();
-        if (service->outstanding_op_cnt_ < aio_queue_size) {
-            op->prepare(&op_queue_);
-            ::io_set_eventfd(&op->iocb_, service->event_fd_);
-            service->pending_submit_ops_.push_back(&op->iocb_);
-            service->post_submit_op(lock);
+        if (result < 0) {
+            op_->ec_.assign(-result, asio::error::get_system_category());
+            op_->bytes_transferred_ = 0;
         }
         else {
-            lock.unlock();
-            while (auto op = op_queue_.front()) {
-                op->ec_ = asio::error::no_buffer_space;
-                op_queue_.pop();
-                io_cleanup.ops_.push(op);
-            }
+            op_->ec_.assign(0, op_->ec_.category());
+            op_->bytes_transferred_ = static_cast<std::size_t>(result);
         }
+        io_cleanup.ops_.push(op_);
+        io_obj->slots_.free(this);
+    }
+    else {
+        // cancelled by notify_fork, so submit it again
+        libaio_service* service = io_obj->service_;
+        mutex::scoped_lock lock(service->mutex_);
+        op_->prepare(this);
+        ::io_set_eventfd(&op_->iocb_, service->event_fd_);
+        service->pending_submit_ops_.push_back(&op_->iocb_);
+        service->post_submit_op(lock);
     }
 
     // io object has been shutdown and must be freed after the last op is completed
-    if (io_object_->shutdown_) {
-        io_cleanup.io_object_to_free_ = io_object_;
-        for (int i = 0; i < max_ops; ++i) {
-            // has pending op, can't be freed
-            if (!io_object_->queues_[i].op_queue_.empty()) {
-                io_cleanup.io_object_to_free_ = nullptr;
-            }
-        }
+    if (io_obj->shutdown_ && !io_obj->slots_.first()) {
+        io_cleanup.io_object_to_free_ = io_obj;
     }
 
     io_cleanup.first_op_ = io_cleanup.ops_.front();
@@ -503,11 +464,11 @@ operation* libaio_service::io_queue::perform_io(int result) {
     return io_cleanup.first_op_;
 }
 
-void libaio_service::io_queue::do_complete(void* owner, operation* base, int, std::size_t bytes_transferred) {
+void libaio_service::io_slot::do_complete(void* owner, operation* base, int, std::size_t bytes_transferred) {
     if (owner) {
-        io_queue* io_q = static_cast<io_queue*>(base);
+        io_slot* slot = static_cast<io_slot*>(base);
         int result = static_cast<int>(bytes_transferred);
-        if (auto op = io_q->perform_io(result); op) {
+        if (auto op = slot->perform_io(result); op) {
             op->complete(owner, 0, 0);
         }
     }
@@ -522,7 +483,8 @@ void libaio_service::submit_batch_op::do_complete(void* owner, operation* base, 
         submit_batch_op* o = static_cast<submit_batch_op*>(base);
         mutex::scoped_lock lock(o->service_->mutex_);
         o->service_->submit_ops();
-        if (!o->service_->pending_submit_ops_.empty()) {
+        // with no room left, reap_io submits the rest
+        if (!o->service_->pending_submit_ops_.empty() && o->service_->outstanding_op_cnt_ < aio_queue_size) {
             // continue to submit batch op
             o->service_->scheduler_.post_immediate_completion(o, true);
         }

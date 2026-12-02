@@ -129,9 +129,9 @@ public:
         typename op::ptr p = { asio::detail::addressof(handler), op::ptr::allocate(handler), 0 };
         p.p = new (p.v) op(success_ec_, impl.descriptor_, impl.state_, offset, buffers, handler, io_ex);
         if (slot.is_connected()) {
-            slot.template emplace<libaio_op_cancellation>(&libaio_service_, &impl.io_object_data_, libaio_service::write_op, &p.p->iocb_);
+            slot.template emplace<libaio_op_cancellation>(&libaio_service_, &impl.io_object_data_, &p.p->iocb_);
         }
-        start_op(impl, libaio_service::write_op, p.p, is_continuation,
+        start_op(impl, p.p, is_continuation,
             buffer_sequence_adapter<asio::const_buffer, ConstBufferSequence>::all_empty(buffers));
         p.v = p.p = 0;
     }
@@ -172,20 +172,20 @@ public:
         typename op::ptr p = { asio::detail::addressof(handler), op::ptr::allocate(handler), 0 };
         p.p = new (p.v) op(success_ec_, impl.descriptor_, impl.state_, offset, buffers, handler, io_ex);
         if (slot.is_connected()) {
-            slot.template emplace<libaio_op_cancellation>(&libaio_service_, &impl.io_object_data_, libaio_service::read_op, &p.p->iocb_);
+            slot.template emplace<libaio_op_cancellation>(&libaio_service_, &impl.io_object_data_, &p.p->iocb_);
         }
-        start_op(impl, libaio_service::read_op, p.p, is_continuation,
+        start_op(impl, p.p, is_continuation,
             buffer_sequence_adapter<asio::mutable_buffer, MutableBufferSequence>::all_empty(buffers));
         p.v = p.p = 0;
     }
 
 private:
-    ASIO_DECL void start_op(implementation_type& impl, int op_type, libaio_operation* op, bool is_continuation, bool noop);
+    ASIO_DECL void start_op(implementation_type& impl, libaio_operation* op, bool is_continuation, bool noop);
 
     class libaio_op_cancellation {
     public:
-        libaio_op_cancellation(libaio_service* s, libaio_service::per_io_object_data* io_object_data, int op_type, void* key)
-            : libaio_service_(s), io_object_data_(io_object_data), op_type_(op_type), key_(key)
+        libaio_op_cancellation(libaio_service* s, libaio_service::per_io_object_data* io_object_data, void* key)
+            : libaio_service_(s), io_object_data_(io_object_data), key_(key)
         {
         }
 
@@ -194,14 +194,13 @@ private:
                     (cancellation_type::terminal
                     | cancellation_type::partial
                     | cancellation_type::total))) {
-                libaio_service_->cancel_op(*io_object_data_, op_type_, key_);
+                libaio_service_->cancel_op(*io_object_data_, key_);
             }
         }
 
     private:
         libaio_service* libaio_service_;
         libaio_service::per_io_object_data* io_object_data_;
-        int op_type_;
         void* key_;
     };
 

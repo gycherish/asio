@@ -203,9 +203,9 @@ uint64_t libaio_file_service::seek(implementation_type& impl, int64_t offset, fi
     return 0;
 }
 
-void libaio_file_service::start_op(implementation_type& impl, int op_type, libaio_operation* op, bool is_continuation, bool noop) {
+void libaio_file_service::start_op(implementation_type& impl, libaio_operation* op, bool is_continuation, bool noop) {
     if (!noop) {
-        libaio_service_.start_op(op_type, impl.io_object_data_, op, is_continuation);
+        libaio_service_.start_op(impl.io_object_data_, op, is_continuation);
     }
     else {
         libaio_service_.post_immediate_completion(op, is_continuation);
